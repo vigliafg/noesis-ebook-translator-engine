@@ -14,7 +14,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "noesis-ebook-translator-engine"
-version = "2.5.0"
+version = "2.6.0"
 description = "CLI + TUI edition of the Noesis Ebook Translator: translate EPUB ebooks using the Ebook Translator engine (verbatim from bookfere's Calibre plugin)."
 readme = "README.md"
 requires-python = ">=3.10"

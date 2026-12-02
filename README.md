@@ -548,7 +548,7 @@ Le release standalone sono compilate con **PyInstaller** su runner nativi
 
 Il workflow `.github/workflows/release.yml` parte manualmente da
 **Actions → build-releases → Run workflow** oppure al push di un tag `v*`
-(es. `git tag v2.5.0 && git push --tags`), creando una **GitHub Release** con gli
+(es. `git tag v2.6.0 && git push --tags`), creando una **GitHub Release** con gli
 artefatti e `SHA256SUMS.txt`. Essendo un'app **da console**, il build
 PyInstaller **non** usa `--windowed`.
 
@@ -563,9 +563,10 @@ noesis-ebook-translator-engine-x86_64.AppImage
 SHA256SUMS.txt
 ```
 
-La versione `2.5.0` è quella di questa edizione. Il **motore verbatim** resta
-quello del desktop `0.10.0`; la `2.5.0` aggiunge il livello agenti (MCP + CLI
-JSON), la documentazione e i test end-to-end.
+La versione `2.6.0` è quella di questa edizione. Il **motore** è lo stesso del
+desktop `0.11.0`; rispetto alla `2.5.0` corregge il reasoning obbligatorio
+(gpt-oss/o1/deepseek-reasoner), applica `translate_parallel` anche alle run
+headless e traduce il testo dentro i link preservando i tag.
 
 ### Build locale (opzionale)
 

@@ -163,7 +163,7 @@ except ImportError:  # pragma: no cover
 # ══════════════════════════════════════════════════════════════════════════════
 #  ``calibre`` compatibility layer (inlined; no Calibre required)
 # ══════════════════════════════════════════════════════════════════════════════
-version = (2, 5, 0)
+version = (2, 6, 0)
 __version__ = "v" + ".".join(str(part) for part in version)
 identifier = "noesis_ebook_translator_engine"
 author = "vigliafg"

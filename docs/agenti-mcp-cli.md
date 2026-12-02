@@ -105,7 +105,7 @@ Struttura:
 
 ```json
 {
-  "server": {"name": "noesis-ebook-translator", "version": "v2.5.0",
+  "server": {"name": "noesis-ebook-translator", "version": "v2.6.0",
              "api_version": "1.0", "protocol": "2025-06-18",
              "protocol_versions": ["2025-06-18", "2025-03-26", "2024-11-05"]},
   "roots": ["/percorso/corrente"],
@@ -331,7 +331,7 @@ Tool di scoperta, da chiamare per primo:
 ```json
 {
   "api_version": "1.0",
-  "engine_version": "v2.5.0",
+  "engine_version": "v2.6.0",
   "server": "noesis-ebook-translator",
   "mcp_protocol": "2025-06-18",
   "mcp_protocol_versions": ["2025-06-18", "2025-03-26", "2024-11-05"],

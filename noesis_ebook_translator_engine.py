@@ -66,7 +66,7 @@ except ImportError:  # pragma: no cover
 # ══════════════════════════════════════════════════════════════════════════════
 #  ``calibre`` compatibility layer (inlined; no Calibre required)
 # ══════════════════════════════════════════════════════════════════════════════
-version = (2, 5, 0)
+version = (2, 6, 0)
 __version__ = "v" + ".".join(str(part) for part in version)
 identifier = "noesis_ebook_translator_engine"
 author = "vigliafg"
@@ -2368,6 +2368,24 @@ class Base:
             return self.api_keys.pop(0)
         return None
 
+    #: Model-name fragments whose endpoint makes reasoning mandatory: asking
+    #: to disable it is an HTTP 400, so the cheapest effort is used instead.
+    reasoning_mandatory = ()
+
+    def reasoning_off(self) -> dict:
+        """The cheapest *valid* reasoning switch for this engine's model.
+
+        The app asks reasoning-capable engines to skip it while translating:
+        it is billed as output and made short segments slow. Some endpoints
+        (``openai/gpt-oss-120b`` on OpenRouter, o1, deepseek-reasoner) make it
+        mandatory and answer 400 to ``{"enabled": false}``, so those get the
+        lowest effort instead of a disable request.
+        """
+        model = getattr(self, 'model', '') or ''
+        if any(tag in model for tag in self.reasoning_mandatory):
+            return {'effort': 'low'}
+        return {'enabled': False}
+
     def swap_api_key(self):
         """Change the API key if the previous one cannot be used."""
         if self.api_key not in self.bad_api_keys:
@@ -3080,6 +3098,12 @@ class ChatgptTranslate(GenAI):
         if self.merge_enabled:
             prompt += (' Ensure that placeholders matching the pattern '
                        '{{id_\\d+}} in the content are retained.')
+        else:
+            # Reserved inline markup (links, images, code) arrives as these
+            # tokens: a dropped token loses the tag or leaves the link text in
+            # the source language.
+            prompt += (' Keep every placeholder like {{id_00001}} in the '
+                       'content unchanged.')
         return prompt
 
     def get_headers(self):
@@ -3924,6 +3948,12 @@ class OpenRouterTranslate(ChatgptTranslate):
     #: know the field answers 400, so no engine gets it unless it says so.
     reasoning_supported = True
 
+    #: Model families that make reasoning mandatory on OpenRouter: a
+    #: ``{"enabled": false}`` request is answered with HTTP 400 ("Reasoning is
+    #: mandatory for this endpoint and cannot be disabled"). ``reasoning_off``
+    #: sends the cheapest effort for these and the plain disable for the rest.
+    reasoning_mandatory = ('gpt-oss', 'o1', 'deepseek-reasoner')
+
     # No persona of its own: the neutral prompt of ``ChatgptTranslate`` is the
     # right default for any genre. The per-book specialisation comes from the
     # app's genre analysis (style addendum appended by ``book.translate_epub``).
@@ -3956,9 +3986,14 @@ class OpenRouterTranslate(ChatgptTranslate):
         body_json = json.loads(super().get_body(text))
         body_json['max_tokens'] = 8192
         # Add reasoning_effort: "low" for supported models
-        if self.model and ("gpt-oss" in self.model or "o1" in self.model or "deepseek-reasoner" in self.model):
+        if self.reasoning_effort_required():
             body_json["reasoning_effort"] = "low"
         return json.dumps(body_json)
+
+    def reasoning_effort_required(self) -> bool:
+        """True when the configured model requires reasoning to stay enabled."""
+        model = self.model or ''
+        return any(tag in model for tag in self.reasoning_mandatory)
 
     def translate_batch(self, segments):
         """
@@ -3993,7 +4028,7 @@ class OpenRouterTranslate(ChatgptTranslate):
         self.apply_reasoning(data)
 
         # reasoning_effort for batch too
-        if self.model and ("gpt-oss" in self.model or "o1" in self.model or "deepseek-reasoner" in self.model):
+        if self.reasoning_effort_required():
             data["reasoning_effort"] = "low"
             
         try:
@@ -5216,6 +5251,21 @@ class TocElement(Element):
 
 
 class PageElement(Element):
+    #: Link text that is a page reference, not prose: the anchor stays one
+    #: placeholder so the number (``1``, ``p. 9``, ``12–14``, ``ix``) is kept
+    #: verbatim instead of being sent to the translator.
+    _LINK_REFERENCE_TEXT = re.compile(
+        r'^\s*(?:p{1,2}\.\s*)?(.*?)\s*$', re.IGNORECASE)
+    _LINK_ROMAN = re.compile(
+        r'^m{0,3}(?:cm|cd|d?c{0,3})(?:xc|xl|l?x{0,3})'
+        r'(?:ix|iv|v?i{0,3})$', re.IGNORECASE)
+    #: URLs and e-mail addresses never get translated either.
+    _LINK_URL_TEXT = re.compile(
+        r'^(?:[a-z][a-z0-9+.-]*://|www\.)'
+        r'|[^\s@]+@[^\s@]+$'
+        r'|^[^\s@]+\.[a-z]{2,}(?:[/:?#]\S*)?$',
+        re.IGNORECASE)
+
     def get_name(self):
         return get_name(self.element)
 
@@ -5240,7 +5290,59 @@ class PageElement(Element):
         element.tail = None
         parent.remove(element)
 
+    @classmethod
+    def _is_link_reference(cls, text):
+        """True when the link text is a page reference (``1``, ``p. ix``)."""
+        match = cls._LINK_REFERENCE_TEXT.match(text)
+        body = match.group(1) if match else text
+        if re.fullmatch(r'\d+(?:\s*[–—-]\s*\d+)?', body):
+            return True
+        return bool(body) and bool(cls._LINK_ROMAN.fullmatch(body))
+
+    def _reserve_wrapped_link(self, element):
+        """Reserve an anchor as an opening/closing placeholder *pair*.
+
+        The link text stays in the segment, so it is translated, and the tag
+        is re-inserted around the translation. Returns ``False`` for links
+        whose text must not be touched (page references, URLs) or that have no
+        text at all (image anchors): the caller reserves those whole, as
+        before. Layout tags are reserved as a whole for the same reason.
+        """
+        if get_name(element) != 'a':
+            return False
+        text = trim(''.join(element.itertext()))
+        if not any(char.isalpha() for char in text):
+            return False
+        if self._is_link_reference(text) or self._LINK_URL_TEXT.match(text):
+            return False
+        opening = copy.deepcopy(element)
+        opening.text = None
+        for child in list(opening):
+            opening.remove(child)
+        opening = get_string(opening, True).strip()
+        if opening.endswith('/>'):
+            opening = opening[:-2].rstrip() + '>'
+        elif opening.endswith('</%s>' % get_name(element)):
+            opening = opening[:-len('</%s>' % get_name(element))]
+        closing = '</%s>' % get_name(element)
+        start_id = len(self.reserve_elements)
+        end_id = start_id + 1
+        self.reserve_elements.append(('open', opening, end_id))
+        self.reserve_elements.append(('close', closing, start_id))
+        element.text = self.placeholder[0].format(
+            format(start_id, '05')) + (element.text or '')
+        end_marker = self.placeholder[0].format(format(end_id, '05'))
+        children = element.getchildren()
+        if children:
+            children[-1].tail = (children[-1].tail or '') + end_marker
+        else:
+            element.text += end_marker
+        return True
+
     def get_content(self):
+        # Called twice per element (preparation and application): start from
+        # scratch so the placeholder ids are stable across both calls.
+        self.reserve_elements = []
         element_copy = self._element_copy()
         if self.remove_pattern is not None:
             for noise in element_copy.xpath(
@@ -5249,16 +5351,30 @@ class PageElement(Element):
         elements = []
         if self.reserve_pattern is not None:
             elements = element_copy.xpath(self.reserve_pattern, namespaces=ns)
-        for eid, element in enumerate(elements):
-            replacement = self.placeholder[0].format(format(eid, '05'))
+        handled = set()
+        for element in elements:
+            target = element
             if get_name(element) in ('sub', 'sup'):
                 parent = element.getparent()
-                if parent is not None and get_name(parent) == 'a' and \
+                if parent is not None and id(parent) not in handled and \
+                        get_name(parent) == 'a' and \
                         parent.text is None and element.tail is None and \
                         len(parent.getchildren()) == 1:
-                    elements[eid] = element = parent
-            self.reserve_elements.append(get_string(element, True))
-            self._safe_remove(element, replacement)
+                    target = parent
+            if id(target) in handled:
+                continue
+            if target.getroottree().getroot() is not element_copy:
+                # Inside markup that was already reserved whole (e.g. a link
+                # inside <code>): its text is not part of this segment.
+                continue
+            handled.add(id(target))
+            if self._reserve_wrapped_link(target):
+                continue
+            replacement = self.placeholder[0].format(
+                format(len(self.reserve_elements), '05'))
+            self.reserve_elements.append(
+                ('whole', get_string(target, True)))
+            self._safe_remove(target, replacement)
         return trim(''.join(element_copy.itertext()))
 
     def _polish_translation(self, translation):
@@ -5267,6 +5383,39 @@ class PageElement(Element):
         # repetition artifacts). Digits and underscores are excluded so that
         # legitimate content such as "100000000" is not silently corrupted.
         return re.sub(r'(([^\W\d_])\2{3})\2*', r'\1', translation)
+
+    def _placeholder_pattern(self, rid):
+        return re.compile(self.placeholder[1].format(
+            r'\s*'.join(format(rid, '05'))))
+
+    def _restore_reserve_elements(self, translation):
+        """Put the reserved markup back in place of its placeholders.
+
+        A translated link arrives as a *pair* of placeholders around the text.
+        If the model dropped, duplicated or swapped one of them, return
+        ``None``: the caller then leaves the element untranslated, because
+        unbalanced markup would either be invalid XHTML or lose the link.
+        """
+        for rid, entry in enumerate(self.reserve_elements):
+            if entry[0] != 'open':
+                continue
+            close_id = entry[2]
+            opens = list(self._placeholder_pattern(rid).finditer(translation))
+            closes = list(
+                self._placeholder_pattern(close_id).finditer(translation))
+            if not opens and not closes:
+                # The pair was in the segment, so both missing means the model
+                # dropped it: applying the text would silently lose the link.
+                return None
+            if len(opens) != 1 or len(closes) != 1 or \
+                    opens[0].start() > closes[0].start():
+                return None
+        # The replacement is markup: pass it through a function so backslashes
+        # and group references in the attributes stay literal.
+        for rid, entry in enumerate(self.reserve_elements):
+            translation = self._placeholder_pattern(rid).sub(
+                lambda _match, markup=entry[1]: markup, translation)
+        return translation
 
     def _create_new_element(
             self, name, content='', copy_attrs=True, excluding_attrs=[]):
@@ -5316,12 +5465,11 @@ class PageElement(Element):
 
         # Escape the markups (<m id=1 />) to replace escaped markups.
         translation = xml_escape(translation)
-        for rid, element in enumerate(self.reserve_elements):
-            pattern = self.placeholder[1].format(
-                r'\s*'.join(format(rid, '05')))
-            # Prevent processe any backslash escapes in the replacement.
-            translation = re.sub(
-                xml_escape(pattern), lambda _: element, translation)
+        translation = self._restore_reserve_elements(translation)
+        if translation is None:
+            # A link placeholder pair did not survive the translation: keep
+            # the original element rather than writing broken markup.
+            return
         translation = self._polish_translation(translation)
 
         element_name = get_name(self.element)
@@ -6265,7 +6413,8 @@ class Translation:
         ``texts``; empty entries mean "still missing" and the caller reports
         them per segment instead of failing the whole run.
 
-        The model's reasoning is switched off for the request: it is billed as
+        The model's reasoning is switched off for the request (or kept at the
+        lowest effort when the endpoint makes it mandatory): it is billed as
         output, and inside a batch it eats the completion budget until the JSON
         is truncated (measured: 4 of 6 replies with ``finish_reason=length``).
         The engine restores its own setting afterwards.
@@ -6338,10 +6487,13 @@ class Translation:
         # completion budget thinking and the JSON comes back truncated
         # (measured: 4 of 6 replies with finish_reason=length). One switch for
         # the whole phase, not per request, so a concurrent batch never races
-        # with the restore.
+        # with the restore. ``reasoning_off`` keeps the request valid on
+        # endpoints where reasoning is mandatory (a plain disable is HTTP 400).
         reasoning = getattr(self.translator, 'reasoning', None)
         if getattr(self.translator, 'reasoning_supported', False):
-            self.translator.reasoning = {'enabled': False}
+            off = getattr(self.translator, 'reasoning_off', None)
+            self.translator.reasoning = (
+                off() if callable(off) else {'enabled': False})
 
         batches = [paragraphs[index:index + batch_size]
                    for index in range(0, len(paragraphs), batch_size)]
@@ -8429,8 +8581,10 @@ APP_DEFAULTS: dict[str, Any] = {
     "export_edition": "original",
     "output_dir": "",
     # Reserve anchors/links so navigation targets and footnote references survive
-    # translation. Emphasis tags (em/i/b/…) are intentionally NOT reserved: their
-    # text must be translated, so the tag is dropped in favour of correct text.
+    # translation. The engine keeps the tag and translates the visible link text
+    # (page references and URLs stay verbatim); emphasis tags (em/i/b/…) are
+    # intentionally NOT reserved: their text must be translated, so the tag is
+    # dropped in favour of correct text.
     # The engine also reserves img/code/br/hr/sub/sup/kbd/abbr/wbr/var/canvas/
     # svg/script/style/math by default. Add more via the `reserve_rules` setting.
     "reserve_rules": ["a"],
@@ -9089,6 +9243,8 @@ def _apply_translation_defaults(translator) -> None:
     (``reasoning_supported``, currently OpenRouter) are asked to skip the
     model's internal reasoning. It cost 2.5x the wall time and 3.5x the money
     for no quality gain in the speed test. A per-engine ``reasoning`` wins.
+    Mandatory-reasoning models cannot be disabled: the engine's
+    ``reasoning_off`` asks for the lowest effort instead of a plain disable.
     """
     config = get_config()
     engine_config = getattr(translator, "config", None) or {}
@@ -9108,29 +9264,54 @@ def _apply_translation_defaults(translator) -> None:
     reasoning = config.get("translate_reasoning")
     if reasoning is None:
         return
-    translator.reasoning = ({"enabled": bool(reasoning)}
-                            if isinstance(reasoning, bool) else reasoning)
+    if isinstance(reasoning, bool):
+        off = getattr(translator, "reasoning_off", None)
+        if reasoning:
+            translator.reasoning = {"enabled": True}
+        else:
+            # Not always ``{"enabled": false}``: mandatory-reasoning endpoints
+            # (gpt-oss on OpenRouter, o1, deepseek-reasoner) answer 400 to a
+            # disable request, so the engine asks for the lowest effort.
+            translator.reasoning = (
+                off() if callable(off) else {"enabled": False})
+    else:
+        translator.reasoning = reasoning
 
 
 def _configure_translator(translator) -> None:
     """Apply the run-level settings that live outside the engine preferences.
 
-    Two rules that the per-engine config cannot express, because they depend on
-    the *mode* of the run:
+    Three rules that the per-engine config cannot express, because they depend
+    on the *mode* of the run:
 
     * parallel means "no artificial throttle": the OpenAI family defaults to
       20 s between requests, which made the concurrency knob pointless (745 s
       vs 112 s on a chapter). Sequential keeps the engine's own interval, which
       is what protects the free/rate-limited services;
+    * parallel also means the configured worker count (``translate_parallel``,
+      8 by default). The GUI used to apply it from ``main.py`` only, so every
+      headless run (CLI and agent layer) silently stayed on the engine's own
+      default — one batch at a time on OpenRouter. A value of ``1`` means "not
+      configured": the wizard writes it when the user did not choose, and the
+      dedicated sequential switch pins ``concurrency_limit=1`` explicitly;
     * batching needs a request budget that fits a whole batch (see
       ``apply_max_tokens``); without it a reasoning model truncates the JSON.
     """
     config = get_config()
+    engine_config = getattr(translator, "config", None) or {}
     try:
         concurrency = int(getattr(translator, "concurrency_limit", 0) or 0)
     except (TypeError, ValueError):  # pragma: no cover - defensive
         concurrency = 0
-    engine_config = getattr(translator, "config", None) or {}
+    if (not config.get("translate_sequential", True)
+            and "concurrency_limit" not in engine_config):
+        try:
+            parallel = int(config.get("translate_parallel") or 0)
+        except (TypeError, ValueError):  # pragma: no cover - defensive
+            parallel = 0
+        if parallel > 1:
+            translator.concurrency_limit = parallel
+            concurrency = parallel
     if concurrency > 1 and "request_interval" not in engine_config:
         translator.request_interval = 0
     if hasattr(translator, "batch_max_tokens"):

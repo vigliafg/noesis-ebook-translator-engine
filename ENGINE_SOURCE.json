@@ -1,7 +1,7 @@
 {
   "desktop_repo": "/home/vigliafg/Documenti/GitHub/noesis-ebook-translator",
-  "desktop_commit": "549ea3104883ec22d4e20d2ae645fe9bb1ef5c46",
-  "synced_at": "2026-11-13T09:28:44+00:00",
+  "desktop_commit": "432fa9eaecd02b4d4725d7c5850532bc598634b8",
+  "synced_at": "2026-12-02T17:53:29+00:00",
   "verbatim": [
     "engines/languages.py",
     "lib/exception.py",
